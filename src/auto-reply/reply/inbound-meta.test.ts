@@ -148,6 +148,25 @@ function createChatWindowContext(params: {
 }
 
 describe("buildInboundMetaSystemPrompt", () => {
+  it("states the fail-safe Telegram quoted-reply contract", () => {
+    const prompt = buildInboundMetaSystemPrompt(
+      {
+        OriginatingChannel: "telegram",
+        Provider: "telegram",
+        Surface: "telegram",
+      } as TemplateContext,
+      EMPTY_CFG,
+    );
+
+    expect(prompt).toContain(
+      "For Telegram messages, when Conversation info includes reply_to_id, first read and explicitly confirm the cited message before interpreting the current message.",
+    );
+    expect(prompt).toContain(
+      "If the cited content is unavailable, state that limitation and provide a provisional response based on the current message without inventing the cited content.",
+    );
+    expect(prompt).toContain("When reply_to_id is absent, process the message normally.");
+  });
+
   it("includes stable routing fields and omits chat ids", () => {
     const prompt = buildInboundMetaSystemPrompt(
       {
@@ -843,6 +862,54 @@ describe("buildInboundUserContextPrefix", () => {
     expect(text.trimEnd().endsWith("#34974:")).toBe(true);
     expect(text).not.toContain("Reply chain of current user message");
     expect(text).not.toContain("Reply target of current user message");
+  });
+
+  it("requires explicit confirmation before interpreting a Telegram reply", () => {
+    const text = buildInboundUserContextPrefix({
+      Provider: "telegram",
+      Surface: "telegram",
+      OriginatingChannel: "telegram",
+      ChatType: "direct",
+      MessageSid: "current-1",
+      ReplyToId: "cited-1",
+      ReplyToBody: "The cited message",
+    } as TemplateContext);
+
+    expect(text).toContain(
+      "Reply target handling: first explicitly confirm the cited Telegram message #cited-1, then interpret the current message.",
+    );
+    expect(text).toContain('Current message:\n[Replying to: "The cited message"]');
+  });
+
+  it("processes a Telegram message normally when no reply target exists", () => {
+    const text = buildInboundUserContextPrefix({
+      Provider: "telegram",
+      Surface: "telegram",
+      OriginatingChannel: "telegram",
+      ChatType: "direct",
+      MessageSid: "current-2",
+    } as TemplateContext);
+
+    expect(text).not.toContain("Reply target handling:");
+    expect(text).not.toContain("Replying to:");
+    expect(parseConversationInfoPayload(text)["message_id"]).toBe("current-2");
+  });
+
+  it("keeps a Telegram reply provisional when the cited content is unavailable", () => {
+    const text = buildInboundUserContextPrefix({
+      Provider: "telegram",
+      Surface: "telegram",
+      OriginatingChannel: "telegram",
+      ChatType: "direct",
+      MessageSid: "current-3",
+      ReplyToId: "missing-cited-message",
+    } as TemplateContext);
+
+    expect(text).toContain(
+      "Reply target handling: the cited Telegram message #missing-cited-message could not be retrieved. State this limitation explicitly, then provide a provisional response based on the current message without inventing the cited content.",
+    );
+    expect(text).toContain("[Reply target #missing-cited-message content unavailable]");
+    expect(text).toContain("Current message:");
   });
 
   it("preserves Telegram inline ReplyToBody tail content", () => {
