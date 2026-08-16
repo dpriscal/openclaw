@@ -1,4 +1,5 @@
 // Tests Dockerfile metadata and expected install commands.
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,20 @@ const dockerSetupDockerfilePaths = ["Dockerfile", "scripts/docker/sandbox/Docker
 
 function collapseDockerContinuations(dockerfile: string): string {
   return dockerfile.replace(/\\\r?\n[ \t]*/g, " ");
+}
+
+function resolveOptionalAptPackages(dockerfile: string, env: NodeJS.ProcessEnv): string {
+  const assignment = collapseDockerContinuations(dockerfile).match(
+    /\bpackages="(\$\{OPENCLAW_IMAGE_APT_PACKAGES:-\$OPENCLAW_DOCKER_APT_PACKAGES\})";/u,
+  )?.[1];
+  if (!assignment) {
+    throw new Error("Dockerfile optional apt package assignment is missing");
+  }
+  const script = `packages="${assignment}"; printf '%s' "$packages"`;
+  return execFileSync("/bin/sh", ["-c", script], {
+    encoding: "utf8",
+    env,
+  });
 }
 
 describe("Dockerfile", () => {
@@ -80,6 +95,38 @@ describe("Dockerfile", () => {
       "ca-certificates curl git hostname lsof openssl procps python3 tini",
     );
     expect(dockerfile).toContain('ENTRYPOINT ["tini", "-s", "--"]');
+  });
+
+  it.runIf(process.platform !== "win32").each([
+    {
+      name: "preferred packages",
+      env: { OPENCLAW_IMAGE_APT_PACKAGES: "python3 wget" },
+      expected: "python3 wget",
+    },
+    {
+      name: "legacy packages when the preferred argument is empty",
+      env: {
+        OPENCLAW_IMAGE_APT_PACKAGES: "",
+        OPENCLAW_DOCKER_APT_PACKAGES: "git curl jq",
+      },
+      expected: "git curl jq",
+    },
+    {
+      name: "no packages when both arguments are absent",
+      env: {},
+      expected: "",
+    },
+    {
+      name: "preferred packages when both arguments are present",
+      env: {
+        OPENCLAW_IMAGE_APT_PACKAGES: "python3",
+        OPENCLAW_DOCKER_APT_PACKAGES: "git",
+      },
+      expected: "python3",
+    },
+  ])("resolves optional apt package args: $name", async ({ env, expected }) => {
+    const dockerfile = await readFile(dockerfilePath, "utf8");
+    expect(resolveOptionalAptPackages(dockerfile, env)).toBe(expected);
   });
 
   it("installs optional browser dependencies after pnpm install", async () => {
@@ -164,6 +211,9 @@ describe("Dockerfile", () => {
     const installIndex = dockerfile.indexOf("pnpm install --frozen-lockfile");
     const postinstallIndex = dockerfile.indexOf("COPY scripts/postinstall-bundled-plugins.mjs");
     const prepareIndex = dockerfile.indexOf("scripts/prepare-git-hooks.mjs");
+    const importGrammarIndex = dockerfile.indexOf(
+      "COPY scripts/lib/guard-inventory-utils.mjs ./scripts/lib/guard-inventory-utils.mjs",
+    );
     const distImportHelperIndex = dockerfile.indexOf(
       "COPY scripts/lib/package-dist-imports.mjs ./scripts/lib/package-dist-imports.mjs",
     );
@@ -176,6 +226,7 @@ describe("Dockerfile", () => {
 
     expect(postinstallIndex).toBeGreaterThan(-1);
     expect(prepareIndex).toBeGreaterThan(-1);
+    expect(importGrammarIndex).toBeGreaterThan(-1);
     expect(distImportHelperIndex).toBeGreaterThan(-1);
     expect(packageManifestIndex).toBeGreaterThan(-1);
     expect(extensionManifestIndex).toBeGreaterThan(-1);
@@ -190,6 +241,7 @@ describe("Dockerfile", () => {
     );
     expect(postinstallIndex).toBeLessThan(installIndex);
     expect(prepareIndex).toBeLessThan(installIndex);
+    expect(importGrammarIndex).toBeLessThan(installIndex);
     expect(distImportHelperIndex).toBeLessThan(installIndex);
     expect(packageManifestIndex).toBeLessThan(installIndex);
     expect(extensionManifestIndex).toBeLessThan(installIndex);
@@ -513,7 +565,7 @@ describe("Dockerfile", () => {
     expect(workflow).toContain("Smoke test arm64 runtime workspace templates");
     expect(workflow).toContain("test -f /app/src/agents/templates/HEARTBEAT.md");
     expect(workflow).toContain('grep -F "Missing workspace template:"');
-    expect(workflow).toContain('test -f "${temp_root}/home/.openclaw/workspace/HEARTBEAT.md"');
+    expect(workflow).not.toContain('test -f "${temp_root}/home/.openclaw/workspace/HEARTBEAT.md"');
   });
 
   it("keeps only the runtime-assets prune proof in full release validation", async () => {
